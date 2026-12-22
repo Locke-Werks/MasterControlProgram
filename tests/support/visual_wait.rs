@@ -624,6 +624,10 @@ fn measure_visual_wait() {
         tokens(crop.0, crop.1)
     );
 
+    // Small, because this part can run for minutes on a desktop in use.
+    drop(canvas);
+    let canvas = Canvas::show(300, 200);
+    let target = canvas.target();
     let idle = Duration::from_secs(
         std::env::var("MCP_MEASURE_IDLE_SECONDS")
             .ok()
