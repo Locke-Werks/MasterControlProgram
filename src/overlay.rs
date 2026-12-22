@@ -52,7 +52,7 @@
 //! exists for. `MCP_OVERLAY_AFFINITY=exclude` opts back in on hardware where it
 //! genuinely works.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,8 @@ const WM_CAPTURE_CHANGED: u32 = WM_APP + 4;
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+/// Visual waits in progress. The glow stays hidden while this is nonzero.
+static WAITS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn is_overlay(hwnd: HWND) -> bool {
     let target = TARGET.load(Ordering::Acquire);
@@ -144,17 +146,51 @@ impl Drop for CaptureGuard {
     fn drop(&mut self) {
         CAPTURE_SUPPRESSED.store(false, Ordering::Release);
         if self.target != 0 && TARGET.load(Ordering::Acquire) == self.target {
-            if let Err(error) = unsafe {
-                PostMessageW(
-                    Some(HWND(self.target as *mut _)),
-                    WM_CAPTURE_CHANGED,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            } {
-                tracing::warn!(%error, "Could not notify the activity glow after capture");
-            }
+            notify_changed(self.target);
         }
+    }
+}
+
+/// Keeps the glow dark for a whole visual wait. Unlike `CaptureGuard` it does
+/// not hold `CAPTURE_LOCK`, so other captures proceed while the wait runs.
+/// Hiding per poll instead would blink the glow five times a second.
+pub(crate) struct WaitGuard(());
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if WAITS.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        let target = TARGET.load(Ordering::Acquire);
+        if target != 0 {
+            notify_changed(target);
+        }
+    }
+}
+
+pub(crate) fn hide_for_wait(timeout: Duration) -> anyhow::Result<WaitGuard> {
+    WAITS.fetch_add(1, Ordering::AcqRel);
+    let wait = WaitGuard(());
+    // The capture guard's lock is released on return. The count alone keeps the
+    // render loop from showing the glow again.
+    drop(suppress_for_capture(timeout)?);
+    Ok(wait)
+}
+
+fn hidden() -> bool {
+    CAPTURE_SUPPRESSED.load(Ordering::Acquire) || WAITS.load(Ordering::Acquire) > 0
+}
+
+fn notify_changed(target: isize) {
+    if let Err(error) = unsafe {
+        PostMessageW(
+            Some(HWND(target as *mut _)),
+            WM_CAPTURE_CHANGED,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    } {
+        tracing::warn!(%error, "Could not notify the activity glow after capture");
     }
 }
 
@@ -564,7 +600,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe {
         match msg {
             WM_CAPTURE_BARRIER => {
-                if CAPTURE_SUPPRESSED.load(Ordering::Acquire) {
+                if hidden() {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 LRESULT(1)
@@ -632,7 +668,7 @@ impl Glow {
                     anyhow::bail!("Activity glow capture synchronization was poisoned")
                 }
             };
-            let alpha = if CAPTURE_SUPPRESSED.load(Ordering::Acquire) {
+            let alpha = if hidden() {
                 0
             } else {
                 alpha
@@ -994,6 +1030,18 @@ mod tests {
         unsafe { glow.render(255) }.unwrap();
         assert!(!glow.visible);
         assert!(glow.gradient.is_none());
+    }
+
+    #[test]
+    fn a_wait_keeps_the_glow_dark_without_holding_the_capture_lock() {
+        let first = hide_for_wait(Duration::from_secs(1)).unwrap();
+        let second = hide_for_wait(Duration::from_secs(1)).unwrap();
+        drop(suppress_for_capture(Duration::from_secs(1)).unwrap());
+        assert!(hidden(), "a capture during a wait must not relight the glow");
+        drop(first);
+        assert!(hidden(), "another wait is still running");
+        drop(second);
+        assert_eq!(WAITS.load(Ordering::Acquire), 0);
     }
 
     /// Step the envelope to `ms` after `start` and report the level, the way

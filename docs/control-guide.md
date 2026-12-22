@@ -2,7 +2,7 @@
 
 This guide covers the features added in v1.4.0, the debugger editing tools added
 in v1.5.0, and the binary analysis tools added in v1.6.0. The
-[README tool catalog](../README.md#tool-catalog) lists all 203 tools. MCP
+[README tool catalog](../README.md#tool-catalog) lists all 204 tools. MCP
 `tools/list` is the authority for input schemas, action enums and per-operation
 bounds.
 

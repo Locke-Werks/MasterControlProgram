@@ -2,8 +2,10 @@ use super::display::{self, DpiScope, Geometry, Rect};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::io::Write;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -16,7 +18,82 @@ use crate::desktop::{require_session, Operation, SessionIdentity};
 
 const MAX_CAPTURE_PIXELS: u64 = 40_000_000;
 const MAX_JPEG_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MIN_MAX_EDGE: u32 = 64;
 static CAPTURE: Mutex<()> = Mutex::new(());
+/// Visual waits that hold, or are about to take, the capture lock. A poll holds
+/// it for tens of milliseconds, so other captures wait for one instead of
+/// failing the way they do behind OCR or another caller's capture.
+static POLLS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub(crate) struct CaptureBusy;
+
+impl std::fmt::Display for CaptureBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A capture or OCR operation is already using the bounded image buffer")
+    }
+}
+
+impl std::error::Error for CaptureBusy {}
+
+struct PollMark;
+
+impl PollMark {
+    fn new() -> Self {
+        POLLS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PollMark {
+    fn drop(&mut self) {
+        POLLS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Field order matters: the lock is released before the poll is unmarked, so a
+// caller that sees no poll can take the lock.
+struct CapturePermit {
+    _lock: MutexGuard<'static, ()>,
+    _poll: Option<PollMark>,
+}
+
+impl CapturePermit {
+    fn take(poll: bool, operation: &Operation) -> Result<Self> {
+        if poll {
+            let mark = PollMark::new();
+            let lock = CAPTURE.try_lock().map_err(|_| CaptureBusy)?;
+            return Ok(Self {
+                _lock: lock,
+                _poll: Some(mark),
+            });
+        }
+        loop {
+            // Read before trying: a poll that ends in between has already
+            // released the lock.
+            let polling = POLLS.load(Ordering::Acquire) > 0;
+            match CAPTURE.try_lock() {
+                Ok(lock) => {
+                    return Ok(Self {
+                        _lock: lock,
+                        _poll: None,
+                    })
+                }
+                Err(TryLockError::WouldBlock) if polling => {
+                    operation.wait(std::time::Duration::from_millis(2))?
+                }
+                Err(_) => return Err(CaptureBusy.into()),
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_max_edge(max_edge: Option<u32>) -> Result<()> {
+    if max_edge.is_some_and(|edge| !(MIN_MAX_EDGE..=u32::from(u16::MAX)).contains(&edge)) {
+        bail!("max_edge must be in {MIN_MAX_EDGE}..={}", u16::MAX);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum CaptureSource {
@@ -65,6 +142,10 @@ pub(crate) struct CursorMetadata {
     pub hotspot_x: Option<u32>,
     pub hotspot_y: Option<u32>,
     pub error: Option<String>,
+    /// Where the pointer was drawn into the pixels, so a visual wait can leave
+    /// it out of a comparison.
+    #[serde(skip)]
+    pub drawn: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,7 +176,7 @@ pub(crate) struct CaptureFrame {
     pub metadata: CaptureMetadata,
     pub bgra: Vec<u8>,
     // Keep the permit through OCR and encoding, not only the GDI allocation.
-    _capture: MutexGuard<'static, ()>,
+    _capture: Option<CapturePermit>,
 }
 
 pub(crate) struct CapturedImage {
@@ -167,34 +248,191 @@ impl CaptureFrame {
                     hotspot_x: None,
                     hotspot_y: None,
                     error: None,
+                    drawn: None,
                 },
                 overlay_exclusion: "not_running",
                 captured_at_unix_ms: 0,
                 limitations: Vec::new(),
             },
             bgra,
-            _capture: CAPTURE.lock().unwrap(),
+            _capture: None,
         }
     }
 
-    pub fn encode(&self, operation: &Operation) -> Result<CapturedImage> {
+    /// Encode the whole frame. `max_edge` shrinks only the encoded copy: the
+    /// frame keeps full resolution for comparison and OCR.
+    pub fn encode(&self, max_edge: Option<u32>, operation: &Operation) -> Result<CapturedImage> {
+        self.encode_area(self.metadata.physical_bounds, max_edge, operation)
+    }
+
+    /// Encode a physical rectangle of the frame.
+    pub fn encode_area(
+        &self,
+        area: Rect,
+        max_edge: Option<u32>,
+        operation: &Operation,
+    ) -> Result<CapturedImage> {
         operation.check()?;
-        validate_allocation(self.metadata.width, self.metadata.height)?;
+        validate_max_edge(max_edge)?;
+        let bounds = self.metadata.physical_bounds;
+        if bounds.intersect(&area) != Some(area) {
+            bail!("The image area lies outside the captured frame");
+        }
+        validate_allocation(area.width, area.height)?;
+        let mut metadata = self.metadata.clone();
+        let mut pixels = Cow::Borrowed(self.bgra.as_slice());
+        if area != bounds {
+            pixels = Cow::Owned(crop(&self.bgra, bounds, area)?);
+            metadata.origin_x = area.x;
+            metadata.origin_y = area.y;
+            metadata.physical_bounds = area;
+            metadata.visible_regions = metadata
+                .visible_regions
+                .iter()
+                .filter_map(|region| region.intersect(&area))
+                .collect();
+        }
+        (metadata.width, metadata.height) = fit(area.width, area.height, max_edge);
+        if (metadata.width, metadata.height) != (area.width, area.height) {
+            pixels = Cow::Owned(downscale(
+                &pixels,
+                (area.width, area.height),
+                (metadata.width, metadata.height),
+                operation,
+            )?);
+            metadata.scale_x = f64::from(metadata.width) / f64::from(area.width);
+            metadata.scale_y = f64::from(metadata.height) / f64::from(area.height);
+            metadata.limitations.push(format!(
+                "This image was downscaled. Mouse tools take physical pixels: x = {} + image_x / {}, y = {} + image_y / {}.",
+                metadata.origin_x, metadata.scale_x, metadata.origin_y, metadata.scale_y
+            ));
+        }
         let mut jpeg = BoundedJpeg(Vec::new());
         jpeg_encoder::Encoder::new(&mut jpeg, 80)
             .encode(
-                &self.bgra,
-                u16::try_from(self.metadata.width)?,
-                u16::try_from(self.metadata.height)?,
+                &pixels,
+                u16::try_from(metadata.width)?,
+                u16::try_from(metadata.height)?,
                 jpeg_encoder::ColorType::Bgra,
             )
             .context("JPEG encoding failed")?;
         operation.check()?;
         Ok(CapturedImage {
             base64_jpeg: STANDARD.encode(&jpeg.0),
-            metadata: self.metadata.clone(),
+            metadata,
         })
     }
+}
+
+/// Image size after limiting the longest edge. Never enlarges.
+fn fit(width: u32, height: u32, max_edge: Option<u32>) -> (u32, u32) {
+    let longest = width.max(height);
+    match max_edge {
+        Some(edge) if edge < longest => {
+            let scale = |value: u32| {
+                let scaled = (u64::from(value) * u64::from(edge) + u64::from(longest) / 2)
+                    / u64::from(longest);
+                scaled.max(1) as u32
+            };
+            (scale(width), scale(height))
+        }
+        _ => (width, height),
+    }
+}
+
+fn crop(bgra: &[u8], bounds: Rect, area: Rect) -> Result<Vec<u8>> {
+    let left = usize::try_from(i64::from(area.x) - i64::from(bounds.x))? * 4;
+    let top = usize::try_from(i64::from(area.y) - i64::from(bounds.y))?;
+    let row = area.width as usize * 4;
+    let stride = bounds.width as usize * 4;
+    let mut cropped = Vec::new();
+    cropped
+        .try_reserve_exact(validate_allocation(area.width, area.height)?)
+        .context("Cannot allocate the cropped image")?;
+    for y in top..top + area.height as usize {
+        let start = y * stride + left;
+        cropped.extend_from_slice(&bgra[start..start + row]);
+    }
+    Ok(cropped)
+}
+
+/// Each output pixel and the source weights it covers, for one axis. When
+/// shrinking, a source pixel touches at most two outputs.
+fn coverage(from: u32, to: u32) -> Vec<(usize, f32, f32)> {
+    let ratio = f64::from(to) / f64::from(from);
+    (0..from)
+        .map(|source| {
+            let start = f64::from(source) * ratio;
+            let end = f64::from(source + 1) * ratio;
+            let first = (start.floor() as u32).min(to - 1);
+            let split = f64::from(first + 1);
+            if end <= split || first + 1 >= to {
+                (first as usize, (end - start) as f32, 0.0)
+            } else {
+                (first as usize, (split - start) as f32, (end - split) as f32)
+            }
+        })
+        .collect()
+}
+
+/// Area-averaging reduction. Nearest-neighbor sampling is cheaper but drops the
+/// one-pixel strokes that make up small interface text.
+fn downscale(
+    bgra: &[u8],
+    (width, height): (u32, u32),
+    (out_width, out_height): (u32, u32),
+    operation: &Operation,
+) -> Result<Vec<u8>> {
+    let columns = coverage(width, out_width);
+    let rows = coverage(height, out_height);
+    let (out_width, stride) = (out_width as usize, width as usize * 4);
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(validate_allocation(out_width as u32, out_height)?)
+        .context("Cannot allocate the downscaled image")?;
+    // One spare cell each way takes the zero-weight spill of the last pixel.
+    let mut line = vec![[0f32; 3]; out_width + 1];
+    let mut current = vec![[0f32; 3]; out_width];
+    let mut next = vec![[0f32; 3]; out_width];
+    let mut emit = |row: &mut Vec<[f32; 3]>| {
+        for pixel in row.iter_mut() {
+            let [b, g, r] = pixel.map(|value| (value + 0.5) as u8);
+            output.extend_from_slice(&[b, g, r, 255]);
+            *pixel = [0.0; 3];
+        }
+    };
+    let mut row = 0;
+    for (y, &(target, near, far)) in rows.iter().enumerate() {
+        if y % 64 == 0 {
+            operation.check()?;
+        }
+        line.fill([0.0; 3]);
+        for (pixel, &(x, left, right)) in bgra[y * stride..(y + 1) * stride]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&columns)
+        {
+            for channel in 0..3 {
+                let value = f32::from(pixel[channel]);
+                line[x][channel] += value * left;
+                line[x + 1][channel] += value * right;
+            }
+        }
+        if target != row {
+            emit(&mut current);
+            std::mem::swap(&mut current, &mut next);
+            row = target;
+        }
+        for x in 0..out_width {
+            for channel in 0..3 {
+                current[x][channel] += line[x][channel] * near;
+                next[x][channel] += line[x][channel] * far;
+            }
+        }
+    }
+    emit(&mut current);
+    Ok(output)
 }
 
 pub(crate) fn validate_allocation(width: u32, height: u32) -> Result<usize> {
@@ -218,7 +456,9 @@ pub(crate) fn capture(
     y: Option<i32>,
     width: Option<u32>,
     height: Option<u32>,
+    max_edge: Option<u32>,
 ) -> Result<CapturedImage> {
+    validate_max_edge(max_edge)?;
     let operation = Operation::new(30_000)?;
     let geometry = display::geometry()?;
     let source = if x.is_none() && y.is_none() && width.is_none() && height.is_none() {
@@ -231,24 +471,29 @@ pub(crate) fn capture(
             height: height.unwrap_or(geometry.virtual_screen.height),
         })
     };
-    capture_geometry(source, geometry, &operation)?.encode(&operation)
+    capture_geometry(source, geometry, false, &operation)?.encode(max_edge, &operation)
 }
 
 pub(crate) fn capture_target(source: CaptureSource, operation: &Operation) -> Result<CaptureFrame> {
-    capture_geometry(source, display::geometry()?, operation)
+    capture_geometry(source, display::geometry()?, false, operation)
+}
+
+/// One observation of a visual wait. The pointer is left out of the pixels, so
+/// moving it is not a change on screen.
+pub(crate) fn capture_poll(source: CaptureSource, operation: &Operation) -> Result<CaptureFrame> {
+    capture_geometry(source, display::geometry()?, true, operation)
 }
 
 fn capture_geometry(
     source: CaptureSource,
     geometry: Geometry,
+    poll: bool,
     operation: &Operation,
 ) -> Result<CaptureFrame> {
     operation.check()?;
     let session = require_session(None)?;
     let _dpi = DpiScope::enter()?;
-    let capture = CAPTURE.try_lock().map_err(|_| {
-        anyhow::anyhow!("A capture or OCR operation is already using the bounded image buffer")
-    })?;
+    let capture = CapturePermit::take(poll, operation)?;
     let (requested, target, window) = match source {
         CaptureSource::Desktop => (geometry.virtual_screen, CaptureIdentity::Desktop, None),
         CaptureSource::Monitor(index) => {
@@ -360,7 +605,14 @@ fn capture_geometry(
             )
             .context("BitBlt could not read the visible desktop")?;
         }
-        cursor = composite_cursor(surface.dc.0, bounds);
+        cursor = if poll {
+            CursorMetadata {
+                state: "excluded",
+                ..CursorMetadata::unavailable()
+            }
+        } else {
+            composite_cursor(surface.dc.0, bounds)
+        };
         if !GdiFlush().as_bool() {
             bail!("GdiFlush failed: {}", windows::core::Error::from_thread());
         }
@@ -396,7 +648,7 @@ fn capture_geometry(
             limitations,
         },
         bgra,
-        _capture: capture,
+        _capture: Some(capture),
     })
 }
 
@@ -512,16 +764,23 @@ impl Drop for CursorIcon {
     }
 }
 
+impl CursorMetadata {
+    fn unavailable() -> Self {
+        Self {
+            state: "unavailable",
+            composited: false,
+            x: None,
+            y: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            error: None,
+            drawn: None,
+        }
+    }
+}
+
 unsafe fn composite_cursor(dc: HDC, bounds: Rect) -> CursorMetadata {
-    let mut metadata = CursorMetadata {
-        state: "unavailable",
-        composited: false,
-        x: None,
-        y: None,
-        hotspot_x: None,
-        hotspot_y: None,
-        error: None,
-    };
+    let mut metadata = CursorMetadata::unavailable();
     let result = (|| -> Result<()> {
         let mut cursor = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
@@ -599,6 +858,7 @@ unsafe fn composite_cursor(dc: HDC, bounds: Rect) -> CursorMetadata {
         .context("DrawIconEx failed")?;
         metadata.state = "composited";
         metadata.composited = true;
+        metadata.drawn = Some(rect);
         Ok(())
     })();
     if let Err(error) = result {
@@ -747,7 +1007,7 @@ mod tests {
             },
             vec![0, 0, 255, 0, 0, 255, 0, 0],
         );
-        let encoded = frame.encode(&Operation::new(1000).unwrap()).unwrap();
+        let encoded = frame.encode(None, &Operation::new(1000).unwrap()).unwrap();
         let bytes = STANDARD.decode(encoded.base64_jpeg).unwrap();
         assert_eq!(&bytes[..2], &[0xff, 0xd8]);
         let header = bytes
@@ -779,7 +1039,7 @@ mod tests {
                 },
                 vec![0; validate_allocation(width, height).unwrap()],
             );
-            let encoded = frame.encode(&Operation::new(5000).unwrap()).unwrap();
+            let encoded = frame.encode(None, &Operation::new(5000).unwrap()).unwrap();
             let bytes = STANDARD.decode(encoded.base64_jpeg).unwrap();
             let header = bytes
                 .windows(2)
@@ -794,6 +1054,134 @@ mod tests {
                 width
             );
         }
+    }
+
+    fn solid(bounds: Rect, bgr: [u8; 3]) -> Vec<u8> {
+        [bgr[0], bgr[1], bgr[2], 0].repeat(bounds.width as usize * bounds.height as usize)
+    }
+
+    #[test]
+    fn max_edge_limits_the_longest_side_and_never_enlarges() {
+        assert_eq!(fit(2940, 1848, None), (2940, 1848));
+        assert_eq!(fit(2940, 1848, Some(1280)), (1280, 805));
+        assert_eq!(fit(1848, 2940, Some(1280)), (805, 1280));
+        assert_eq!(fit(800, 600, Some(800)), (800, 600));
+        assert_eq!(fit(800, 600, Some(4000)), (800, 600));
+        assert_eq!(fit(65535, 1, Some(64)), (64, 1));
+        for edge in [0, MIN_MAX_EDGE - 1, 65536] {
+            assert!(validate_max_edge(Some(edge)).is_err(), "{edge}");
+        }
+        assert!(validate_max_edge(None).is_ok());
+    }
+
+    #[test]
+    fn downscaling_averages_the_pixels_each_output_covers() {
+        let operation = Operation::new(5000).unwrap();
+        // One white pixel in each 2x2 block averages to a quarter.
+        let mut checker = vec![0; 8 * 4 * 4];
+        for y in (0..4).step_by(2) {
+            for x in (0..8).step_by(2) {
+                checker[(y * 8 + x) * 4..][..3].fill(200);
+            }
+        }
+        let half = downscale(&checker, (8, 4), (4, 2), &operation).unwrap();
+        assert_eq!(half, [50, 50, 50, 255].repeat(8));
+
+        // Uneven ratios must neither darken nor brighten a flat color.
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 101,
+            height: 67,
+        };
+        let flat = downscale(&solid(bounds, [10, 120, 250]), (101, 67), (64, 42), &operation);
+        assert_eq!(flat.unwrap(), [10, 120, 250, 255].repeat(64 * 42));
+        let expired = Operation::new(1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(downscale(&checker, (8, 4), (4, 2), &expired).is_err());
+    }
+
+    #[test]
+    fn a_downscaled_pixel_maps_back_to_the_physical_pixel_it_shows() {
+        let operation = Operation::new(5000).unwrap();
+        let bounds = Rect {
+            x: -1500,
+            y: -300,
+            width: 1000,
+            height: 610,
+        };
+        let frame = CaptureFrame::fixture(bounds, solid(bounds, [0, 0, 0]));
+        let image = frame.encode(Some(384), &operation).unwrap().metadata;
+        assert_eq!((image.width, image.height), (384, 234));
+        assert_eq!((image.origin_x, image.origin_y), (-1500, -300));
+        assert_eq!(image.physical_bounds, bounds);
+        assert_eq!(frame.metadata.scale_x, 1.0);
+        assert!(image.limitations.last().unwrap().contains("physical pixels"));
+        for (x, y) in [(0, 0), (500, 305), (977, 590), (13, 401)] {
+            let mut marked = solid(bounds, [0, 0, 0]);
+            for row in y..y + 6 {
+                for column in x..x + 6 {
+                    marked[(row * 1000 + column) * 4..][..3].fill(255);
+                }
+            }
+            let small = downscale(&marked, (1000, 610), (384, 234), &operation).unwrap();
+            let brightest = (0..384 * 234).max_by_key(|index| small[index * 4]).unwrap();
+            let found_x = (brightest % 384) as f64 / image.scale_x;
+            let found_y = (brightest / 384) as f64 / image.scale_y;
+            assert!((found_x - x as f64).abs() <= 6.0, "{found_x} for {x}");
+            assert!((found_y - y as f64).abs() <= 6.0, "{found_y} for {y}");
+        }
+    }
+
+    #[test]
+    fn a_crop_reports_its_own_origin_and_scale() {
+        let operation = Operation::new(5000).unwrap();
+        let bounds = Rect {
+            x: -10,
+            y: 20,
+            width: 4,
+            height: 3,
+        };
+        let bgra: Vec<u8> = (0..48).collect();
+        let area = Rect {
+            x: -9,
+            y: 21,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(
+            crop(&bgra, bounds, area).unwrap(),
+            [20, 21, 22, 23, 24, 25, 26, 27, 36, 37, 38, 39, 40, 41, 42, 43]
+        );
+        let frame = CaptureFrame::fixture(bounds, bgra);
+        let image = frame.encode_area(area, None, &operation).unwrap().metadata;
+        assert_eq!((image.origin_x, image.origin_y), (-9, 21));
+        assert_eq!((image.width, image.height, image.scale_x), (2, 2, 1.0));
+        assert_eq!(image.physical_bounds, area);
+        assert!(frame
+            .encode_area(Rect { x: -11, ..area }, None, &operation)
+            .is_err());
+    }
+
+    #[test]
+    fn captures_wait_for_a_poll_but_not_for_each_other() {
+        let _desktop = crate::desktop::desktop_test_lock();
+        let operation = Operation::new(5000).unwrap();
+        let other = CapturePermit::take(false, &operation).unwrap();
+        let error = CapturePermit::take(false, &operation).err().unwrap();
+        assert!(error.is::<CaptureBusy>());
+        assert!(CapturePermit::take(true, &operation).is_err());
+        drop(other);
+        let (taken, wait) = std::sync::mpsc::channel();
+        let poll = std::thread::spawn(move || {
+            let operation = Operation::new(5000).unwrap();
+            let _poll = CapturePermit::take(true, &operation).unwrap();
+            taken.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        wait.recv().unwrap();
+        assert!(CapturePermit::take(false, &operation).is_ok());
+        poll.join().unwrap();
     }
 
     #[test]

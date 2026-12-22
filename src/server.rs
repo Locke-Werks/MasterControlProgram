@@ -404,6 +404,11 @@ pub struct ScreenCaptureInput {
     )]
     #[serde(default, deserialize_with = "crate::coerce::opt_num")]
     pub height: Option<u32>,
+    #[schemars(
+        description = "Shrink the returned image so its longest edge is at most this many pixels (64 or more). Never enlarges. Image pixels then differ from mouse coordinates: x = origin_x + image_x / scale_x, y = origin_y + image_y / scale_y. Default: full resolution."
+    )]
+    #[serde(default, deserialize_with = "crate::coerce::opt_num")]
+    pub max_edge: Option<u32>,
 }
 
 // Computer Use: Mouse
@@ -509,6 +514,11 @@ pub(crate) struct InputBatchInput {
         description = "Optional screenshot taken after the steps, including when a step failed: {\"kind\": desktop|monitor|window|region, ...} as in desktop_snapshot. Omit for no image."
     )]
     pub capture: Option<crate::desktop::SnapshotTarget>,
+    #[schemars(
+        description = "Shrink the capture so its longest edge is at most this many pixels (64 or more). Mouse steps still take physical pixels: x = OriginX + image_x / ScaleX, y = OriginY + image_y / ScaleY. Default: full resolution."
+    )]
+    #[serde(default, deserialize_with = "crate::coerce::opt_num")]
+    pub max_edge: Option<u32>,
 }
 
 // Performance
@@ -1675,7 +1685,7 @@ impl MasterControlProgram {
     // all native Win32 via SendInput and GDI. No PowerShell in the loop.
 
     #[tool(
-        description = "Capture a screenshot of the full virtual screen (all monitors) or a specific region. Returns the image as JPEG. Coordinates used here match exactly what the mouse tools expect, in virtual screen pixels, which can be negative on multi-monitor setups. Use this to see what's on screen before taking actions."
+        description = "Capture a screenshot of the full virtual screen (all monitors) or a specific region. Returns the image as JPEG. Coordinates used here match exactly what the mouse tools expect, in virtual screen pixels, which can be negative on multi-monitor setups. Optional max_edge returns a smaller image and reports the scale to convert its pixels back. Use this to see what's on screen before taking actions."
     )]
     async fn screen_capture(
         &self,
@@ -1685,7 +1695,13 @@ impl MasterControlProgram {
         tracing::info!(tool = "screen_capture", "▶ native");
 
         match crate::runtime::blocking(move || {
-            crate::win32::screen::capture(input.x, input.y, input.width, input.height)
+            crate::win32::screen::capture(
+                input.x,
+                input.y,
+                input.width,
+                input.height,
+                input.max_edge,
+            )
         })
         .await
         {
@@ -1804,6 +1820,9 @@ impl MasterControlProgram {
                 crate::win32::input::MAX_PAUSE_MS
             ));
         }
+        if let Err(error) = crate::win32::screen::validate_max_edge(input.max_edge) {
+            return err(format!("{error:#}; no input was sent"));
+        }
         let guard = match input.guard_window_ref {
             Some(window_ref) => {
                 let desktop = self.desktop.clone();
@@ -1834,6 +1853,7 @@ impl MasterControlProgram {
             desktop.snapshot(crate::desktop::SnapshotInput {
                 target: Some(target),
                 image: Some(true),
+                max_edge: input.max_edge,
                 accessibility: Some(false),
                 ..Default::default()
             })
@@ -1843,17 +1863,19 @@ impl MasterControlProgram {
             Ok(mut snapshot) => {
                 if let (Some(image), Some(capture)) = (snapshot.image.take(), &snapshot.capture) {
                     result.content.push(Content::image(image, "image/jpeg"));
-                    result.content.push(Content::text(
-                        serde_json::json!({
-                            "Capture": {
-                                "SnapshotId": snapshot.snapshot_id,
-                                "OriginX": capture.origin_x, "OriginY": capture.origin_y,
-                                "Width": capture.width, "Height": capture.height,
-                                "ScaleX": capture.scale_x, "ScaleY": capture.scale_y,
-                            }
-                        })
-                        .to_string(),
-                    ));
+                    let mut report = serde_json::json!({
+                        "Capture": {
+                            "SnapshotId": snapshot.snapshot_id,
+                            "OriginX": capture.origin_x, "OriginY": capture.origin_y,
+                            "Width": capture.width, "Height": capture.height,
+                            "ScaleX": capture.scale_x, "ScaleY": capture.scale_y,
+                        }
+                    });
+                    if (capture.scale_x, capture.scale_y) != (1.0, 1.0) {
+                        report["Capture"]["Conversion"] =
+                            "Downscaled. Mouse steps take physical pixels: x = OriginX + image_x / ScaleX, y = OriginY + image_y / ScaleY".into();
+                    }
+                    result.content.push(Content::text(report.to_string()));
                 } else {
                     result
                         .content

@@ -18,6 +18,9 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
+#[path = "support/visual_wait.rs"]
+mod visual_wait;
+
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const FIXTURE_HELPER: &str = "mcp_fixture_process";
 const FAILURE_TEXT: &str = "Fixture startup failed: the disposable configuration file is missing.";

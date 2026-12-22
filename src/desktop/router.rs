@@ -1,3 +1,4 @@
+use super::visual::{VisualWaitInput, VisualWaitResult, DEFAULT_TIMEOUT_MS, GRACE_MS};
 use super::*;
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -229,6 +230,54 @@ impl crate::server::MasterControlProgram {
                 )),
             })),
         }
+    }
+
+    #[tool(
+        description = "Wait until pixels change or settle, then return one small image, instead of polling with screenshots. Watches a desktop, monitor, window or region about five times a second in this server; use it for content without accessible controls, such as a canvas, video or remote desktop, and ui_wait when a control or window condition is known. Pass baseline_id from a snapshot taken before an action so a fast change is not missed. Reports satisfied/timed_out/canceled/failed with changed regions; a timeout returns the last frame. Pointer movement is not a change. A steady mark on screen shows that watching is in progress. Supply operation_id to cancel via desktop_cancel."
+    )]
+    async fn desktop_wait_visual(
+        &self,
+        Parameters(mut input): Parameters<VisualWaitInput>,
+    ) -> Result<CallToolResult, McpError> {
+        let started = Instant::now();
+        let operation_id = input
+            .operation_id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+            .clone();
+        let until = input.until;
+        // An out-of-range timeout is rejected by the wait itself.
+        let budget = input
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .saturating_add(GRACE_MS)
+            .min(MAX_OPERATION_MS);
+        let desktop = self.desktop.clone();
+        let mut waited = match with_deadline(
+            Some(budget),
+            budget,
+            crate::runtime::blocking_with_timeout(budget, move || desktop.wait_visual(input)),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let mut result = VisualWaitResult::empty(operation_id, until);
+                if error.downcast_ref::<OperationStopped>() == Some(&OperationStopped::TimedOut) {
+                    result.outcome = WaitOutcome::TimedOut;
+                }
+                result.elapsed_ms = started.elapsed().as_millis() as u64;
+                result.error = Some(format!("{error:#}"));
+                result
+            }
+        };
+        let image = waited.jpeg.take();
+        let mut result = response(Ok(waited))?;
+        if let Some(image) = image {
+            result
+                .content
+                .insert(0, Content::image(image, "image/jpeg"));
+        }
+        Ok(result)
     }
 
     #[tool(

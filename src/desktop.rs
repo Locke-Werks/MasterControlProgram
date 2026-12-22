@@ -16,6 +16,8 @@ mod observation;
 pub(crate) mod ocr;
 mod router;
 pub(crate) mod uia;
+mod visual;
+mod watch_mark;
 pub(crate) mod windows;
 
 /// Serializes tests that drive real desktop state.
@@ -363,6 +365,11 @@ pub(crate) enum SnapshotTarget {
 pub(crate) struct SnapshotInput {
     pub target: Option<SnapshotTarget>,
     pub image: Option<bool>,
+    #[schemars(
+        description = "Shrink the returned image so its longest edge is at most this many pixels (64 or more). Never enlarges. Comparison and OCR still use full resolution. Mouse tools take physical pixels: x = origin_x + image_x / scale_x, y = origin_y + image_y / scale_y. Default: full resolution."
+    )]
+    #[serde(default, deserialize_with = "crate::coerce::opt_num")]
+    pub max_edge: Option<u32>,
     pub accessibility: Option<bool>,
     pub ocr: Option<bool>,
     pub ocr_language: Option<String>,
@@ -559,6 +566,47 @@ impl Desktop {
         })
     }
 
+    fn resolve_target(
+        &self,
+        target: &SnapshotTarget,
+    ) -> Result<(screen::CaptureSource, Option<WindowRecord>)> {
+        Ok(match target {
+            SnapshotTarget::Desktop => (screen::CaptureSource::Desktop, None),
+            SnapshotTarget::Monitor { index } => (screen::CaptureSource::Monitor(*index), None),
+            SnapshotTarget::Region {
+                x,
+                y,
+                width,
+                height,
+            } => (
+                screen::CaptureSource::Region(display::Rect {
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                }),
+                None,
+            ),
+            SnapshotTarget::Window { window_ref } => {
+                if window_ref.is_empty() || window_ref.len() > 128 {
+                    bail!("Invalid window_ref");
+                }
+                let window = self.windows.resolve(window_ref)?;
+                (screen::CaptureSource::Window(window.clone()), Some(window))
+            }
+        })
+    }
+
+    /// Whether a window still is where it was before a capture of it.
+    fn window_unchanged(&self, window: &WindowRecord) -> Result<bool> {
+        let current = self.windows.resolve(&window.window_ref)?;
+        Ok(current.identity == window.identity
+            && current.bounds == window.bounds
+            && !current.minimized
+            && current.visible
+            && !current.cloaked)
+    }
+
     pub fn snapshot(&self, input: SnapshotInput) -> Result<SnapshotResult> {
         if input
             .baseline_id
@@ -567,6 +615,7 @@ impl Desktop {
         {
             bail!("baseline_id must contain 1..=128 bytes");
         }
+        screen::validate_max_edge(input.max_edge)?;
         if input.max_depth.is_some_and(|depth| depth > uia::MAX_DEPTH)
             || input
                 .max_nodes
@@ -580,30 +629,7 @@ impl Desktop {
             .start(input.operation_id, input.timeout_ms.unwrap_or(10_000))?;
         let target = input.target.unwrap_or_default();
         let geometry = display::geometry()?;
-        let mut window = None;
-        let source = match &target {
-            SnapshotTarget::Desktop => screen::CaptureSource::Desktop,
-            SnapshotTarget::Monitor { index } => screen::CaptureSource::Monitor(*index),
-            SnapshotTarget::Region {
-                x,
-                y,
-                width,
-                height,
-            } => screen::CaptureSource::Region(display::Rect {
-                x: *x,
-                y: *y,
-                width: *width,
-                height: *height,
-            }),
-            SnapshotTarget::Window { window_ref } => {
-                if window_ref.is_empty() || window_ref.len() > 128 {
-                    bail!("Invalid window_ref");
-                }
-                let resolved = self.windows.resolve(window_ref)?;
-                window = Some(resolved.clone());
-                screen::CaptureSource::Window(resolved)
-            }
-        };
+        let (source, window) = self.resolve_target(&target)?;
         let query_bounds = match &source {
             screen::CaptureSource::Desktop => Some(geometry.virtual_screen),
             screen::CaptureSource::Monitor(index) => Some(
@@ -631,13 +657,7 @@ impl Desktop {
         {
             let frame = screen::capture_target(source, &operation)?;
             if let Some(window) = &window {
-                let current = self.windows.resolve(&window.window_ref)?;
-                if current.identity != window.identity
-                    || current.bounds != window.bounds
-                    || current.minimized
-                    || !current.visible
-                    || current.cloaked
-                {
+                if !self.window_unchanged(window)? {
                     bail!("The window changed identity, position or visibility during capture; no image is being attributed to the old target");
                 }
             }
@@ -667,7 +687,9 @@ impl Desktop {
             result.changes = Some(changes);
             result.retention = Some(retention);
             if input.image.unwrap_or(true) {
-                result.image = Some(frame.encode(&operation)?.base64_jpeg);
+                let image = frame.encode(input.max_edge, &operation)?;
+                result.capture = Some(image.metadata);
+                result.image = Some(image.base64_jpeg);
             }
         }
         if input.accessibility.unwrap_or(true) {
